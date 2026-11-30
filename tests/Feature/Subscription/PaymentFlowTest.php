@@ -79,7 +79,7 @@ class PaymentFlowTest extends TestCase
             $this->assertStringContainsString('name="'.$name.'" value="'.$value.'"', $html, $name);
         }
 
-        $desc = 'Womens Hub Community membership '.$payment->invoice_id.' tg'.$user->telegram_id;
+        $desc = 'Womens Hub Community membership '.$payment->invoice_id.' u'.$user->id;
         $this->assertStringContainsString('name="Desc" value="'.$desc.'"', $html);
         $this->assertStringContainsString(
             'name="SignatureValue" value="'.md5('000123:'.$payment->invoice_id.':1:60000:000:'.$desc.':local-fake-merchant-pass').'"',
@@ -96,7 +96,7 @@ class PaymentFlowTest extends TestCase
         $payment = $this->checkoutFor($this->active(), Plan::Private);
 
         $this->assertMatchesRegularExpression('/^[\x20-\x7E]+$/', app(\App\Services\Payments\WebPayment\Checkout::class)->description($payment));
-        $this->assertSame(2000000, $payment->amount);
+        $this->assertSame(1900000, $payment->amount);
     }
 
     public function test_a_second_click_reuses_the_unexpired_invoice(): void
@@ -262,7 +262,7 @@ class PaymentFlowTest extends TestCase
         $texts = collect(Telegram::getRequestHistory())
             ->map(fn ($item) => json_decode((string) ($item['request'] ?? array_values($item)[0])->getBody(), true)['text'] ?? '')
             ->implode("\n");
-        $this->assertStringContainsString('Подписка <b>WOMEN’S HUB COMMUNITY</b> включена', $texts);
+        $this->assertStringContainsString('Подписка <b>WOMEN’S HUB ACTIVE</b> включена', $texts);
     }
 
     public function test_a_declined_payment_changes_nothing(): void
@@ -275,7 +275,7 @@ class PaymentFlowTest extends TestCase
             ->assertRedirect(route('account.subscription.fail', ['invoiceid' => $payment->invoice_id]));
 
         $this->assertSame(Payment::STATUS_FAILED, $payment->fresh()->status);
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
 
         $this->asParticipant($user)
             ->get(route('account.subscription.fail', ['invoiceid' => $payment->invoice_id]))
@@ -306,7 +306,7 @@ class PaymentFlowTest extends TestCase
         $user = $this->active();
         $payment = $this->checkoutFor($user, Plan::Active);
         // Имитатор «банка» знает об оплате.
-        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => 60000, 'currency' => '000', 'istest' => true, 'rrn' => '1', 'lastdgt' => '4242']]]);
+        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => $payment->amount, 'currency' => '000', 'istest' => true, 'rrn' => '1', 'lastdgt' => '4242']]]);
 
         $this->post('/payment/result', $this->paidNotification($payment))->assertOk()->assertSee('OK');
 
@@ -321,7 +321,7 @@ class PaymentFlowTest extends TestCase
 
         $this->post('/payment/result', $this->paidNotification($payment))->assertOk();
 
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
         $this->assertSame(Payment::STATUS_VERIFYING, $payment->fresh()->status);
     }
 
@@ -343,7 +343,7 @@ class PaymentFlowTest extends TestCase
         $tampered['paymentsum'] = '100';
         $this->post('/payment/result', $tampered)->assertStatus(400);
 
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
         $this->assertSame(Payment::STATUS_PENDING, $payment->fresh()->status);
     }
 
@@ -368,7 +368,7 @@ class PaymentFlowTest extends TestCase
         $payment = $this->checkoutFor($user, Plan::Active);
         $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => 100, 'currency' => '000', 'istest' => true]]]);
 
-        // Банк (с верной подписью) прислал сумму 1 рубль вместо 600.
+        // Банк (с верной подписью) прислал сумму 1 рубль вместо 5000.
         $cheap = $this->paidNotification($payment, ['paymentsum' => '100']);
         $cheap['signature'] = Signature::paid($payment->invoice_id, 'paid', '100', '000', $cheap['date'], 'local-fake-merchant-pass');
         $this->post('/payment/result', $cheap)->assertOk();
@@ -376,7 +376,7 @@ class PaymentFlowTest extends TestCase
         $payment->refresh();
         $this->assertSame(Payment::STATUS_VERIFYING, $payment->status);
         $this->assertStringContainsString('сумма', $payment->payload['anomaly']);
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan(), 'тариф за 1 рубль не включается');
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan(), 'тариф за 1 рубль не включается');
 
         // Нестыковка по признаку теста: боевое оповещение по тестовому счёту.
         $other = $this->checkoutFor($this->active(), Plan::Active);
@@ -390,7 +390,7 @@ class PaymentFlowTest extends TestCase
     {
         $user = $this->active();
         $payment = $this->checkoutFor($user, Plan::Active);
-        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => 60000, 'currency' => '000', 'istest' => true]]]);
+        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => $payment->amount, 'currency' => '000', 'istest' => true]]]);
         $notification = $this->paidNotification($payment);
 
         $this->post('/payment/result', $notification)->assertOk();
@@ -408,7 +408,7 @@ class PaymentFlowTest extends TestCase
     {
         $user = $this->active();
         $payment = $this->checkoutFor($user, Plan::Active);
-        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => 60000, 'currency' => '000', 'istest' => true]]]);
+        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => $payment->amount, 'currency' => '000', 'istest' => true]]]);
 
         $this->get('/payment/result?'.http_build_query($this->paidNotification($payment)))->assertOk();
 
@@ -423,7 +423,7 @@ class PaymentFlowTest extends TestCase
         $this->post('/payment/result', $this->failedNotification($payment))->assertOk();
 
         $this->assertSame(Payment::STATUS_FAILED, $payment->fresh()->status);
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
 
         // Позднее «оплачено» по уже закрытому счёту ничего не меняет.
         $this->post('/payment/result', $this->paidNotification($payment))->assertOk();
@@ -452,7 +452,7 @@ class PaymentFlowTest extends TestCase
             ->assertSee(__('subscription.result.processing_title'))
             ->assertSee('http-equiv="refresh"', false);
 
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
     }
 
     public function test_the_result_page_never_shows_someone_elses_invoice(): void
@@ -503,15 +503,15 @@ class PaymentFlowTest extends TestCase
         });
         $date = now()->format('dmY');
         $this->post('/payment/result', [
-            'status' => 'paid', 'paymentsum' => '60000', 'paymentcurrency' => '000', 'invoiceid' => $payment->invoice_id,
+            'status' => 'paid', 'paymentsum' => (string) $payment->amount, 'paymentcurrency' => '000', 'invoiceid' => $payment->invoice_id,
             'date' => $date, 'istest' => '0', 'rrn' => '77',
-            'signature' => Signature::paid($payment->invoice_id, 'paid', '60000', '000', $date, 'prod-secret'),
+            'signature' => Signature::paid($payment->invoice_id, 'paid', (string) $payment->amount, '000', $date, 'prod-secret'),
         ])->assertOk();
 
         $payment->refresh();
         $this->assertSame(Payment::STATUS_VERIFYING, $payment->status);
         $this->assertNotEmpty($payment->payload['last_error']);
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
 
         // Через несколько минут банк снова доступен: фоновая сверка подтверждает оплату и включает тариф.
         $bankUp = true;
@@ -591,7 +591,7 @@ class PaymentFlowTest extends TestCase
         $payment->refresh();
         $this->assertSame(Payment::STATUS_VERIFYING, $payment->status);
         $this->assertStringContainsString('сумма', $payment->payload['anomaly']);
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
     }
 
     public function test_a_payment_after_the_participant_deleted_the_profile_is_kept_for_a_refund(): void
@@ -603,7 +603,7 @@ class PaymentFlowTest extends TestCase
         $payment->refresh();
         $this->assertNull($payment->bot_user_id, 'платёж остаётся в истории, даже если профиль удалён');
 
-        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => 60000, 'currency' => '000', 'istest' => true]]]);
+        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => $payment->amount, 'currency' => '000', 'istest' => true]]]);
         $this->post('/payment/result', $this->paidNotification($payment))->assertOk();
 
         $this->assertSame(Payment::STATUS_PAID, $payment->fresh()->status);

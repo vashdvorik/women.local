@@ -68,6 +68,19 @@ class EventTest extends TestCase
         $this->assertNull($event->rawTranslation('ro'));
     }
 
+    public function test_new_news_goes_first_on_the_site_and_in_the_admin(): void
+    {
+        $old = Event::create(['position' => 1, 'is_published' => true]);
+
+        $this->actingAsAdmin()->post(route('admin.events.store'), $this->payload())->assertRedirect(route('admin.events.index'));
+        $first = Event::query()->whereKeyNot($old->id)->firstOrFail();
+
+        $this->actingAsAdmin()->post(route('admin.events.store'), $this->payload())->assertSessionHasNoErrors();
+        $second = Event::query()->whereKeyNot([$old->id, $first->id])->firstOrFail();
+
+        $this->assertSame([$second->id, $first->id, $old->id], Event::ordered()->pluck('id')->all());
+    }
+
     public function test_changing_the_publication_date_updates_a_label_that_only_repeated_the_old_date(): void
     {
         // Так подпись записана у новостей архива: она повторяет дату и главнее неё на карточке.

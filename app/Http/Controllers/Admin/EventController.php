@@ -15,6 +15,7 @@ use App\Support\EventEditorData;
 use App\Support\Locales;
 use Carbon\Carbon;
 use Illuminate\Contracts\View\View;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -38,6 +39,19 @@ class EventController extends Controller
         return view('admin.events.index', compact('events'));
     }
 
+    /** Порядок новостей на сайте: приходит списком id в новом порядке (перетаскивание и кнопки в списке). */
+    public function reorder(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'ids' => ['required', 'array', 'min:1'],
+            'ids.*' => ['integer', 'exists:events,id'],
+        ]);
+
+        Event::applyOrder($data['ids']);
+
+        return response()->json(['ok' => true]);
+    }
+
     public function create(): View
     {
         $event = new Event(['tone' => CardTone::DEFAULT]);
@@ -57,7 +71,8 @@ class EventController extends Controller
                 'starts_at' => $request->validated('starts_at'),
                 'url' => $request->validated('url'),
                 'is_published' => $request->boolean('is_published'),
-                'position' => $this->nextPosition(Event::class),
+                // Новая новость встаёт первой: позиция на единицу меньше самой первой (колонка знаковая, ≤ 0 допустимо).
+                'position' => (Event::min('position') ?? 1) - 1,
             ]);
 
             $this->syncFlatTranslations($event, $translations, self::TEXT_FIELDS);

@@ -17,12 +17,19 @@ function uid() {
         'b-' + Math.random().toString(36).slice(2, 14);
 }
 
+// Те же формы ссылок, что разбирает сервер (App\Support\YouTube).
+function youtubeId(url) {
+    const m = String(url || '').match(/(?:youtu\.be\/|[?&]v=|\/shorts\/|\/embed\/|\/live\/)([A-Za-z0-9_-]{11})/);
+    return m ? m[1] : null;
+}
+
 const CELLS = { image: 1, gallery_2: 2, gallery_3: 3, gallery_4: 4 };
 
 function blankData(type) {
     if (type === 'text' || type === 'embed') return { html: '' };
     if (type === 'heading') return { text: '', level: 'h2' };
     if (type === 'image') return { path: null };
+    if (type === 'video') return { url: '', vertical: false };
     if (type === 'file') return { path: null, title: '', name: null, size: null };
     return { images: Array(CELLS[type]).fill(null) };
 }
@@ -88,6 +95,16 @@ function blockEditor(initial) {
         // «HTML-код» — структурный блок: одинаков для всех языков.
         setEmbedHtml(i, html) {
             LOCALES.forEach((l) => { this.blocks[l][i].data.html = html; });
+        },
+
+        // «Видео YouTube»: ссылка и ориентация общие для всех языков. Ссылка вида /shorts/ сразу делает блок вертикальным.
+        youtubeId,
+        setVideoUrl(i, url) {
+            const vertical = url.includes('/shorts/') ? true : this.blocks.ru[i].data.vertical;
+            LOCALES.forEach((l) => Object.assign(this.blocks[l][i].data, { url, vertical }));
+        },
+        setVideoVertical(i, vertical) {
+            LOCALES.forEach((l) => { this.blocks[l][i].data.vertical = vertical; });
         },
 
         // Прокрутить к блоку так, чтобы он оказался в поле зрения после добавления
@@ -309,6 +326,7 @@ Alpine.data('articleEditor', (initial, cancelUrl) => ({
         if (b.type === 'file') return !!b.data.path;
         if (this.blockText(b)) return true;
         if (b.type === 'embed') return !!(b.data.html || '').trim();
+        if (b.type === 'video') return !!youtubeId(b.data.url);
         if (b.type === 'image') return !!b.data.path;
         if (b.data.images) return b.data.images.some(Boolean);
         return false;

@@ -309,6 +309,7 @@ Route::middleware(['admin.locale', 'auth', 'admin.email', 'admin.flush-public-ca
         Route::post('experts/{expert}/move', [Admin\ExpertController::class, 'move'])->name('experts.move');
 
         Route::get('events', [Admin\EventController::class, 'index'])->name('events.index');
+        Route::post('events/reorder', [Admin\EventController::class, 'reorder'])->name('events.reorder');
         Route::get('events/create', [Admin\EventController::class, 'create'])->name('events.create');
         Route::post('events', [Admin\EventController::class, 'store'])->name('events.store');
         Route::get('events/{event}/edit', [Admin\EventController::class, 'edit'])->name('events.edit');

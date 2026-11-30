@@ -9,7 +9,7 @@
         : '/uploads/'.$path;
 @endphp
 <div class="miro-prose">
-    @foreach($blocks as $block)
+    @foreach(\App\Support\Blocks::forDisplay($blocks) as $block)
         @php $data = $block['data'] ?? []; @endphp
 
         @switch($block['type'] ?? '')
@@ -47,6 +47,23 @@
                 @else
                     <h2>{{ $data['text'] ?? '' }}</h2>
                 @endif
+                @break
+
+            @case('video')
+                <div class="miro-prose__video">
+                    @include('partials.youtube-frame', ['id' => $data['id'], 'lang' => $lang ?? 'ru'])
+                </div>
+                @break
+
+            @case('video_row')
+                {{-- Вертикальные ролики (Shorts): стоят в ряд по центру, на телефоне друг под другом. --}}
+                <div class="miro-prose__videos">
+                    @foreach($data['ids'] as $videoId)
+                        <div class="miro-prose__video miro-prose__video--vertical">
+                            @include('partials.youtube-frame', ['id' => $videoId, 'lang' => $lang ?? 'ru'])
+                        </div>
+                    @endforeach
+                </div>
                 @break
 
             @case('image')

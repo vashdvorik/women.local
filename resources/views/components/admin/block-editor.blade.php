@@ -6,7 +6,7 @@
     <template x-for="(block, i) in blocks.{{ $locale }}" :key="block.uid">
         <div class="block-card" :id="'block-' + block.uid">
             <p class="block-card__type" x-text="@js([
-                'text' => __('Текст'), 'heading' => __('Заголовок'), 'embed' => __('HTML-код'), 'file' => __('Файл (PDF)'), 'image' => __('Изображение'),
+                'text' => __('Текст'), 'heading' => __('Заголовок'), 'embed' => __('HTML-код'), 'file' => __('Файл (PDF)'), 'video' => __('Видео YouTube'), 'image' => __('Изображение'),
                 'gallery_2' => __('Галерея из 2'), 'gallery_3' => __('Галерея из 3'), 'gallery_4' => __('Галерея из 4'),
             ])[block.type]"></p>
 
@@ -205,6 +205,36 @@
                     </div>
                 </template>
 
+                {{-- ВИДЕО YOUTUBE: ссылка, как в разделе «Видео»; на сайте играет прямо на странице --}}
+                <template x-if="block.type === 'video'">
+                    <div class="space-y-3 max-w-xl">
+                        <div class="space-y-1">
+                            <label class="field-label">{{ __('Ссылка на видео') }}</label>
+                            <input type="url" class="field-input" maxlength="500" placeholder="https://www.youtube.com/watch?v=…"
+                                   :value="block.data.url" @input="setVideoUrl(i, $event.target.value)">
+                        </div>
+                        <p class="field-hint" x-show="block.data.url && !youtubeId(block.data.url)">
+                            {{ __('Ссылка не распознана. Подходят ссылки youtube.com/watch, youtu.be и youtube.com/shorts.') }}
+                        </p>
+                        <div class="flex flex-wrap gap-4 text-ui">
+                            <label class="flex items-center gap-2">
+                                <input type="radio" :name="'video-shape-{{ $locale }}-' + block.uid" :checked="!block.data.vertical" @change="setVideoVertical(i, false)">
+                                {{ __('Горизонтальное') }}
+                            </label>
+                            <label class="flex items-center gap-2">
+                                <input type="radio" :name="'video-shape-{{ $locale }}-' + block.uid" :checked="block.data.vertical" @change="setVideoVertical(i, true)">
+                                {{ __('Вертикальное (Shorts)') }}
+                            </label>
+                        </div>
+                        <template x-if="youtubeId(block.data.url)">
+                            <img :src="'https://i.ytimg.com/vi/' + youtubeId(block.data.url) + '/hqdefault.jpg'" alt=""
+                                 class="rounded-sm object-cover" :class="block.data.vertical ? 'w-28' : 'w-64'"
+                                 :style="block.data.vertical ? 'aspect-ratio: 9 / 16' : 'aspect-ratio: 16 / 9'">
+                        </template>
+                        <p class="field-hint">{{ __('Вертикальные видео, добавленные подряд, встанут на странице в один ряд.') }}</p>
+                    </div>
+                </template>
+
                 {{-- ИЗОБРАЖЕНИЕ --}}
                 <template x-if="block.type === 'image'">
                     <div class="max-w-md">
@@ -285,6 +315,7 @@
         <button type="button" class="btn-secondary" @click="addBlock('heading')">{{ __('Заголовок') }}</button>
         <button type="button" class="btn-secondary" @click="addBlock('embed')">{{ __('HTML-код') }}</button>
         <button type="button" class="btn-secondary" @click="addBlock('file')">{{ __('Файл (PDF)') }}</button>
+        <button type="button" class="btn-secondary" @click="addBlock('video')">{{ __('Видео YouTube') }}</button>
         <button type="button" class="btn-secondary" @click="addBlock('image')">{{ __('Изображение') }}</button>
         <button type="button" class="btn-secondary" @click="addBlock('gallery_2')">{{ __('Галерея 2') }}</button>
         <button type="button" class="btn-secondary" @click="addBlock('gallery_3')">{{ __('Галерея 3') }}</button>

@@ -110,6 +110,7 @@ class TranslationStatus
 
         return match ($block['type'] ?? null) {
             'embed' => filled(trim($block['data']['html'] ?? '')),
+            'video' => YouTube::id((string) ($block['data']['url'] ?? '')) !== null,
             'image' => filled($block['data']['path'] ?? null),
             'gallery_2', 'gallery_3', 'gallery_4' => collect($block['data']['images'] ?? [])->filter()->isNotEmpty(),
             default => false,

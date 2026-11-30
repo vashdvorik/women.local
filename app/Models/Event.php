@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\HasManualOrder;
 use App\Models\Concerns\HasTranslations;
 use App\Support\CardTone;
 use App\Support\Locales;
@@ -18,6 +19,7 @@ use Illuminate\Database\Eloquent\Model;
  */
 class Event extends Model
 {
+    use HasManualOrder;
     use HasTranslations;
 
     /** Формат даты по языку: «18 июня», «June 18», «18 iunie». */

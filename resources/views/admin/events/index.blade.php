@@ -9,24 +9,32 @@
             <a href="{{ route('admin.events.create') }}" class="btn-primary mt-4">{{ __('Добавить новость') }}</a>
         </div>
     @else
-        <div class="overflow-x-auto">
+        <p class="text-reading text-ink-muted">
+            {{ __('Перетащите новость за значок слева (или нажмите стрелки), чтобы поменять порядок на сайте. Новые новости встают первыми.') }}
+        </p>
+
+        <div x-data="rowReorder(@js(route('admin.events.reorder')), @js(['saving' => __('Сохраняем порядок…'), 'saved' => __('Порядок сохранён.'), 'error' => __('Не удалось сохранить порядок. Обновите страницу и попробуйте ещё раз.')]))" class="overflow-x-auto">
+            <p class="text-reading text-ink-muted min-h-[1.5rem]" role="status" aria-live="polite" x-text="message()"></p>
             <table class="data-table">
                 <thead>
                     <tr>
+                        <th class="w-28">{{ __('Порядок') }}</th>
                         <th class="w-24"></th>
                         <th>{{ __('Название') }}</th>
                         <th class="w-40">{{ __('Тип') }}</th>
                         <th class="w-40">{{ __('Дата') }}</th>
                         <th class="w-28">{{ __('Языки') }}</th>
                         <th class="w-28">{{ __('На сайте') }}</th>
-                        <th class="w-28">{{ __('Порядок') }}</th>
                         <th class="w-40"></th>
                     </tr>
                 </thead>
-                <tbody>
+                <tbody x-ref="body" @dragover="over($event)" @drop.prevent>
                     @foreach($events as $event)
                         @php $ru = $event->rawTranslation('ru'); @endphp
-                        <tr>
+                        <tr data-id="{{ $event->id }}" @dragstart="start($event)" @dragend="end()">
+                            <td>
+                                <x-admin.reorder-handle />
+                            </td>
                             <td>
                                 @if($event->imageUrl())
                                     <img src="{{ $event->imageUrl() }}" alt="" class="w-20 rounded-sm"
@@ -51,10 +59,6 @@
                                 {{ $event->translations->pluck('locale')->map(fn ($l) => strtoupper($l))->join(' · ') }}
                             </td>
                             <td><x-admin.status-badge :status="$event->is_published ? 'published' : 'draft'" /></td>
-                            <td>
-                                <x-admin.move-buttons :action="route('admin.events.move', $event)"
-                                                      :first="$loop->first" :last="$loop->last" />
-                            </td>
                             <td>
                                 <div class="flex items-center justify-end gap-2">
                                     <a href="{{ route('admin.events.edit', $event) }}" class="btn-quiet">{{ __('Изменить') }}</a>

@@ -26,7 +26,7 @@ class Blocks
      * то есть одинаковый для всех языков. `file` — PDF для скачивания (каталог,
      * брошюра): сам файл общий для всех языков, переводится только название.
      */
-    public const ARTICLE_KINDS = ['text', 'heading', 'embed', 'file', 'image', 'gallery_2', 'gallery_3', 'gallery_4'];
+    public const ARTICLE_KINDS = ['text', 'heading', 'embed', 'file', 'video', 'image', 'gallery_2', 'gallery_3', 'gallery_4'];
 
     /** Альбом — это фотографии, а не статья: только блоки с изображениями. */
     public const ALBUM_KINDS = ['image', 'gallery_2', 'gallery_3', 'gallery_4'];
@@ -45,6 +45,48 @@ class Blocks
     public static function isImageKind(string $type): bool
     {
         return in_array($type, self::IMAGE_KINDS, true);
+    }
+
+    /**
+     * Для вывода на сайте: идущие подряд вертикальные видео собираются в один ряд `video_row`, чтобы они стояли рядом,
+     * а не длинной колонкой. Блок видео с неразобранной ссылкой пропускается; горизонтальное получает `data.id`.
+     *
+     * @param  array<int, array>  $blocks
+     * @return array<int, array>
+     */
+    public static function forDisplay(array $blocks): array
+    {
+        $result = [];
+
+        foreach ($blocks as $block) {
+            if (($block['type'] ?? null) !== 'video') {
+                $result[] = $block;
+
+                continue;
+            }
+
+            $id = YouTube::id((string) ($block['data']['url'] ?? ''));
+
+            if ($id === null) {
+                continue;
+            }
+
+            if (empty($block['data']['vertical'])) {
+                $result[] = ['type' => 'video', 'data' => ['id' => $id]];
+
+                continue;
+            }
+
+            $last = array_key_last($result);
+
+            if ($last !== null && ($result[$last]['type'] ?? null) === 'video_row') {
+                $result[$last]['data']['ids'][] = $id;
+            } else {
+                $result[] = ['type' => 'video_row', 'data' => ['ids' => [$id]]];
+            }
+        }
+
+        return $result;
     }
 
     /** Пустой текстовый блок — им открывается новый материал. */
@@ -141,6 +183,14 @@ class Blocks
             return [
                 'text' => is_string($data['text'] ?? null) ? trim($data['text']) : '',
                 'level' => $level,
+            ];
+        }
+
+        // «Видео YouTube»: ссылка и ориентация кадра, общие для всех языков. Идентификатор берётся из ссылки при показе.
+        if ($type === 'video') {
+            return [
+                'url' => is_string($data['url'] ?? null) ? mb_substr(trim($data['url']), 0, 500) : '',
+                'vertical' => filter_var($data['vertical'] ?? false, FILTER_VALIDATE_BOOLEAN),
             ];
         }
 
