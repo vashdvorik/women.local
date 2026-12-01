@@ -47,8 +47,9 @@ final class Checkout
         $quote = app(UpgradePricing::class)->quote($user, $plan);
         $amount = $quote['payable'];
 
-        // Не заводим новый счёт на каждое нажатие: пока предыдущий не истёк, показываем его же. Но только если цена
-        // с тех пор не менялась: после смены цены в админке участница получает счёт на новую сумму.
+        // Не заводим новый счёт на каждое нажатие: пока у предыдущего осталось не меньше половины срока, показываем его
+        // же (на последней минуте участница не успела бы ввести карту). Но только если цена с тех пор не менялась:
+        // после смены цены в админке участница получает счёт на новую сумму.
         $existing = Payment::query()
             ->where('bot_user_id', $user->id)
             ->where('plan', $plan->value)
@@ -56,7 +57,7 @@ final class Checkout
             ->where('driver', $this->gateway->driver())
             ->where('is_test', (bool) config('webpayment.is_test'))
             ->where('status', Payment::STATUS_PENDING)
-            ->where('expires_at', '>', now())
+            ->where('expires_at', '>', now()->addMinutes(intdiv((int) config('webpayment.lifetime', 30), 2)))
             ->latest('id')
             ->first();
 

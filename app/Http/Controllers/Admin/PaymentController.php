@@ -7,7 +7,6 @@ use App\Models\Payment;
 use App\Models\Subscription;
 use App\Services\Payments\WebPayment\PaymentReconciler;
 use App\Services\Subscriptions\SubscriptionNotifier;
-use App\Services\Subscriptions\SubscriptionService;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -66,38 +65,58 @@ class PaymentController extends Controller
 
         $message = $payment->isPaid()
             ? __('Банк подтвердил оплату, тариф включён.')
-            : __('Статус счёта: «:status».', ['status' => $payment->statusLabel()]).(($payment->payload['last_error'] ?? null) ? ' '.__('Банк не ответил: :error', ['error' => $payment->payload['last_error']]) : '');
+            : __('Статус счёта: «:status».', ['status' => $payment->statusLabel()]).' '.$this->bankAnswer($payment);
 
         return redirect()->route('admin.payments.show', $payment)->with($payment->isPaid() ? 'success' : 'error', $message);
+    }
+
+    /** Что банк ответил на только что сделанный запрос: чтобы администратор не принимал наш статус за ответ банка. */
+    private function bankAnswer(Payment $payment): string
+    {
+        if ($error = $payment->payload['last_error'] ?? null) {
+            return __('Банк не ответил: :error', ['error' => $error]);
+        }
+
+        $answer = $payment->payload['bank_state'] ?? null;
+
+        if (! is_array($answer)) {
+            return '';
+        }
+
+        if (($answer['found'] ?? null) === false) {
+            return __('Банк не нашёл этот счёт: :message', ['message' => $answer['message'] ?: '—']);
+        }
+
+        return __('Ответ банка сейчас: состояние :state :description', [
+            'state' => $answer['state'] ?? '—',
+            'description' => $answer['statedescription'] ?? '',
+        ]);
     }
 
     /**
      * Подтвердить оплату вручную: когда администратор сам увидел деньги в кабинете банка, а автоматическая проверка
      * не сошлась (расхождение суммы, потерянное оповещение). Включает тариф так же, как обычная оплата.
      */
-    public function confirm(Payment $payment, SubscriptionService $subscriptions, SubscriptionNotifier $notifier): RedirectResponse
+    public function confirm(Payment $payment, PaymentReconciler $reconciler, SubscriptionNotifier $notifier): RedirectResponse
     {
         abort_if($payment->botUser === null, 422, __('Участницы уже нет: тариф выдать некому. Верните деньги в банке.'));
 
-        $subscription = DB::transaction(function () use ($payment, $subscriptions): Subscription {
+        $subscription = DB::transaction(function () use ($payment, $reconciler): Subscription {
             // Строка блокируется, чтобы двойной клик (или одновременная сверка с банком) не выдал тариф дважды.
             $payment = Payment::query()->lockForUpdate()->findOrFail($payment->id);
             abort_if($payment->isPaid(), 422, __('Платёж уже подтверждён.'));
 
-            $payment->forceFill([
-                'status' => Payment::STATUS_PAID,
-                'paid_at' => now(),
-                'payload' => array_merge($payment->payload ?? [], ['manual_confirmation' => now()->toIso8601String()]),
-            ])->save();
+            $payload = array_merge($payment->payload ?? [], ['manual_confirmation' => now()->toIso8601String()]);
 
-            return $subscriptions->grant(
-                $payment->botUser,
-                $payment->planEnum(),
-                $payment->months,
-                Subscription::SOURCE_PAYMENT,
-                $payment,
-                __('Подтверждено вручную: :invoice', ['invoice' => $payment->invoice_id]),
-            );
+            // Спорный вопрос решён: пометка остаётся в данных счёта, но больше не показывается как расхождение.
+            if (isset($payload['anomaly'])) {
+                $payload['resolved_anomaly'] = $payload['anomaly'];
+                unset($payload['anomaly'], $payload['hold']);
+            }
+
+            $payment->forceFill(['status' => Payment::STATUS_PAID, 'paid_at' => now(), 'payload' => $payload])->save();
+
+            return $reconciler->activate($payment, __('Подтверждено вручную: :invoice', ['invoice' => $payment->invoice_id]));
         });
 
         $notifier->activated($subscription);

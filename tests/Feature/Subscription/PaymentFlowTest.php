@@ -425,9 +425,10 @@ class PaymentFlowTest extends TestCase
         $this->assertSame(Payment::STATUS_FAILED, $payment->fresh()->status);
         $this->assertSame(Plan::None, $user->fresh()->currentPlan());
 
-        // Позднее «оплачено» по уже закрытому счёту ничего не меняет.
+        // Позднее «оплачено» не выбрасывается: счёт уходит на проверку, но без подтверждения банка тарифа нет.
         $this->post('/payment/result', $this->paidNotification($payment))->assertOk();
-        $this->assertSame(Payment::STATUS_FAILED, $payment->fresh()->status);
+        $this->assertSame(Payment::STATUS_VERIFYING, $payment->fresh()->status);
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
     }
 
     public function test_the_notification_endpoint_needs_no_csrf_token_and_no_login(): void

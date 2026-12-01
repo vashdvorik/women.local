@@ -13,6 +13,7 @@ use App\Services\Payments\WebPayment\PaymentsUnavailable;
 use App\Services\Subscriptions\PlanPurchase;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Validation\Rule;
 use Illuminate\View\View;
 
@@ -91,7 +92,9 @@ class SubscriptionController extends Controller
         $invoice = (string) ($request->input('invoiceid') ?? $request->input('InvoiceId') ?? $request->input('nivid') ?? session('payment_invoice', ''));
         $payment = $invoice !== '' ? $user->payments()->where('invoice_id', $invoice)->first() : null;
 
-        if ($payment !== null && $payment->isOpen()) {
+        // Спрашиваем банк и по закрытому без оплаты счёту: участница могла заплатить уже после того, как он закрылся.
+        // Не чаще раза в 20 секунд на счёт: страницу можно обновлять сколько угодно.
+        if ($payment !== null && ! $payment->isPaid() && Cache::add('payment-result-check:'.$payment->id, true, now()->addSeconds(20))) {
             $payment = $this->reconciler->check($payment);
         }
 

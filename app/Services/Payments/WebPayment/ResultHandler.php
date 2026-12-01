@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Services\Payments\WebPayment;
 
 use App\Models\Payment;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -68,17 +69,14 @@ final class ResultHandler
             return self::UNKNOWN_INVOICE;
         }
 
-        // Повторный вызов по уже закрытому счёту безвреден: сообщаем «принято» и ничего не меняем.
-        if ($payment->isFinal()) {
+        // Повторный вызов по уже оплаченному счёту безвреден. Счета «не оплачен», «отменён», «истёк» сюда проходят:
+        // оплата могла прийти позже, и выбрасывать такое оповещение нельзя (банк его не повторяет).
+        if ($payment->isPaid()) {
             return self::OK;
         }
 
         if ($status === 'fail') {
-            $payment->forceFill([
-                'status' => Payment::STATUS_FAILED,
-                'checked_at' => now(),
-                'payload' => array_merge($payment->payload ?? [], ['result' => $this->safe($p)]),
-            ])->save();
+            $this->recordFailure($payment, $p);
 
             return self::OK;
         }
@@ -95,27 +93,77 @@ final class ResultHandler
             $problem = 'признак теста в оповещении не совпал со счётом';
         }
 
-        $payload = array_merge($payment->payload ?? [], ['result' => $this->safe($p)]);
+        // Строка блокируется: фоновая сверка могла как раз в этот момент отметить счёт оплаченным, и затереть это
+        // «проверяется» значило бы потом выдать тариф второй раз.
+        $payment = DB::transaction(function () use ($payment, $p, $problem): ?Payment {
+            $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+
+            if ($locked->isPaid()) {
+                return null;
+            }
+
+            if ($locked->isClosedUnpaid()) {
+                Log::critical('Web-платёж: банк сообщил об оплате по уже закрытому счёту', ['invoice' => $locked->invoice_id, 'was' => $locked->status]);
+            }
+
+            $payload = array_merge($locked->payload ?? [], ['result' => $this->safe($p)]);
+
+            if ($problem !== null) {
+                $payload['anomaly'] = $problem;
+                $locked->forceFill(['status' => Payment::STATUS_VERIFYING, 'payload' => $payload, 'checked_at' => now()])->save();
+            } else {
+                $locked->forceFill([
+                    'status' => Payment::STATUS_VERIFYING,
+                    'rrn' => ($p['rrn'] ?? '') !== '' ? $p['rrn'] : $locked->rrn,
+                    'last_digits' => ($p['lastdgt'] ?? '') !== '' ? substr($p['lastdgt'], -4) : $locked->last_digits,
+                    'payload' => $payload,
+                ])->save();
+            }
+
+            return $locked;
+        });
+
+        if ($payment === null) {
+            return self::OK;
+        }
 
         if ($problem !== null) {
-            $payload['anomaly'] = $problem;
-            $payment->forceFill(['status' => Payment::STATUS_VERIFYING, 'payload' => $payload, 'checked_at' => now()])->save();
             Log::critical('Web-платёж: оповещение об оплате не совпало со счётом', ['invoice' => $invoice, 'problem' => $problem]);
 
             return self::OK;
         }
 
-        $payment->forceFill([
-            'status' => Payment::STATUS_VERIFYING,
-            'rrn' => ($p['rrn'] ?? '') !== '' ? $p['rrn'] : $payment->rrn,
-            'last_digits' => ($p['lastdgt'] ?? '') !== '' ? substr($p['lastdgt'], -4) : $payment->last_digits,
-            'payload' => $payload,
-        ])->save();
-
         // Решающий шаг: тариф включится, только если банк сам подтвердит оплату через GetState.
         $this->reconciler->check($payment);
 
         return self::OK;
+    }
+
+    /**
+     * «fail» закрывает только счёт, который ждал оплаты. Это не окончательно: со второй попытки на той же странице
+     * банка оплата может пройти, и тогда придёт «paid». Счёт, по которому банк уже сообщал об оплате, не трогаем.
+     *
+     * @param  array<string, string>  $p
+     */
+    private function recordFailure(Payment $payment, array $p): void
+    {
+        DB::transaction(function () use ($payment, $p): void {
+            $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+
+            if ($locked->isPaid()) {
+                return;
+            }
+
+            $key = $locked->bankReportedPaid() ? 'result_fail' : 'result';
+            $locked->payload = array_merge($locked->payload ?? [], [$key => $this->safe($p)]);
+            $locked->checked_at = now();
+
+            if ($locked->status === Payment::STATUS_PENDING) {
+                $locked->status = Payment::STATUS_FAILED;
+            }
+
+            $locked->save();
+        });
     }
 
     /**

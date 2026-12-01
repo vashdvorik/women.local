@@ -56,7 +56,7 @@ class SubscriptionAdminTest extends TestCase
             $this->asParticipant($user)->{$method}($url)->assertRedirect(route('login'));
         }
 
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
         $this->assertSame(Payment::STATUS_PENDING, $payment->fresh()->status);
     }
 
@@ -80,11 +80,11 @@ class SubscriptionAdminTest extends TestCase
         $all = $this->actingAsAdmin()->get(route('admin.subscriptions.index'))->assertOk();
         $all->assertSee('Анна Открытая')->assertSee('Белла Комьюнити')->assertSee('Вера Приват')->assertDontSee('Галина Новая');
 
-        $this->actingAsAdmin()->get(route('admin.subscriptions.index', ['filter' => 'community']))
+        $this->actingAsAdmin()->get(route('admin.subscriptions.index', ['filter' => 'active']))
             ->assertSee('Белла Комьюнити')->assertDontSee('Вера Приват')->assertDontSee('Анна Открытая');
         $this->actingAsAdmin()->get(route('admin.subscriptions.index', ['filter' => 'private']))
             ->assertSee('Вера Приват')->assertDontSee('Белла Комьюнити');
-        $this->actingAsAdmin()->get(route('admin.subscriptions.index', ['filter' => 'open']))
+        $this->actingAsAdmin()->get(route('admin.subscriptions.index', ['filter' => 'none']))
             ->assertSee('Анна Открытая')->assertDontSee('Белла Комьюнити')->assertDontSee('Вера Приват');
         $this->actingAsAdmin()->get(route('admin.subscriptions.index', ['q' => 'Вера']))
             ->assertSee('Вера Приват')->assertDontSee('Анна Открытая');
@@ -122,7 +122,7 @@ class SubscriptionAdminTest extends TestCase
         $this->travelTo(now()->startOfSecond());
 
         $this->actingAsAdmin()->post(route('admin.subscriptions.grant', $user), [
-            'plan' => 'community', 'mode' => 'months', 'months' => 6, 'note' => 'перевод на счёт', 'notify' => '1',
+            'plan' => 'active', 'mode' => 'months', 'months' => 6, 'note' => 'перевод на счёт', 'notify' => '1',
         ])->assertRedirect(route('admin.subscriptions.edit', $user))->assertSessionHas('success');
 
         $user->refresh();
@@ -167,7 +167,7 @@ class SubscriptionAdminTest extends TestCase
             $this->actingAsAdmin()->post(route('admin.subscriptions.grant', $user), $payload)->assertSessionHasErrors();
         }
 
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
         $this->assertSame(0, Subscription::count());
 
         // Неодобренной участнице тариф не выдаётся.
@@ -182,7 +182,7 @@ class SubscriptionAdminTest extends TestCase
 
         $this->actingAsAdmin()->post(route('admin.subscriptions.revoke', $user))->assertSessionHas('success');
 
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
         $this->asParticipant($user)->get(route('account.people'))->assertOk()->assertSee('Купить подписку');
     }
 
@@ -216,7 +216,7 @@ class SubscriptionAdminTest extends TestCase
 
         $this->assertStringContainsString($payment->invoice_id, $html);
         $this->assertStringContainsString('Ирина Деталь', $html);
-        $this->assertStringContainsString('600,00', $html);
+        $this->assertStringContainsString('5 000,00', $html);
         $this->assertStringContainsString('Расхождение с банком', $html);
         $this->assertStringContainsString('сумма: у нас 60000, у банка 100', $html);
         $this->assertStringNotContainsString(config('webpayment.merchant_pass'), $html);
@@ -226,7 +226,7 @@ class SubscriptionAdminTest extends TestCase
     {
         $user = BotUser::factory()->approved()->create();
         $payment = $this->checkoutFor($user, Plan::Active);
-        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => 60000, 'currency' => '000', 'istest' => true, 'rrn' => '9']]]);
+        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => $payment->amount, 'currency' => '000', 'istest' => true, 'rrn' => '9']]]);
 
         $this->actingAsAdmin()->post(route('admin.payments.recheck', $payment))
             ->assertRedirect(route('admin.payments.show', $payment))
@@ -256,7 +256,7 @@ class SubscriptionAdminTest extends TestCase
         $payment->refresh();
         $this->assertSame(Payment::STATUS_PENDING, $payment->status, 'непонятный ответ не должен ни оплачивать, ни закрывать счёт');
         $this->assertNull($payment->bank_state);
-        $this->assertSame(Plan::Community, $user->fresh()->currentPlan());
+        $this->assertSame(Plan::None, $user->fresh()->currentPlan());
         $this->assertStringContainsString('Merchant 000123 is not allowed to use GetState', $payment->payload['last_error']);
 
         $page = $this->actingAsAdmin()->get(route('admin.payments.show', $payment))->assertOk()->getContent();
@@ -282,7 +282,8 @@ class SubscriptionAdminTest extends TestCase
     private function paymentWith(string $status, bool $test): Payment
     {
         $payment = $this->checkoutFor(BotUser::factory()->approved()->create(), Plan::Active);
-        $payment->update(['status' => $status, 'is_test' => $test]);
+        // Закрытый боевой счёт удаляется, когда банк подтвердил, что оплаты нет (4 — просрочен).
+        $payment->update(['status' => $status, 'is_test' => $test, 'bank_state' => in_array($status, Payment::CLOSED_UNPAID_STATUSES, true) ? 4 : null]);
 
         return $payment;
     }
@@ -328,7 +329,7 @@ class SubscriptionAdminTest extends TestCase
     {
         $user = BotUser::factory()->approved()->create();
         $payment = $this->checkoutFor($user, Plan::Active);
-        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => 60000, 'currency' => '000', 'istest' => true, 'rrn' => '9']]]);
+        $payment->update(['payload' => ['fake' => ['state' => 1, 'sum' => $payment->amount, 'currency' => '000', 'istest' => true, 'rrn' => '9']]]);
         $this->actingAsAdmin()->post(route('admin.payments.recheck', $payment));
 
         $this->assertSame(Plan::Active, $user->fresh()->currentPlan());

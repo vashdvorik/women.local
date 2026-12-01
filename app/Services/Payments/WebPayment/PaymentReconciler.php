@@ -19,6 +19,10 @@ use Throwable;
  * оплату нужно подтвердить запросом GetState. Поэтому тариф включается только здесь, и только если банк ответил
  * «оплачен», а сумма, валюта и признак теста совпали с нашим счётом.
  *
+ * Окончателен только статус «оплачен». «Не оплачен», «отменён» и «истёк» — это то, что было известно на тот момент:
+ * участница могла оплатить в последнюю минуту или со второй попытки, а банк — подтвердить позже. Поэтому такие
+ * счета можно перепроверить (кнопкой в админке) и сами они перепроверяются ещё несколько дней.
+ *
  * Метод apply() безопасно вызывать сколько угодно раз и одновременно (ResultURL, страница «Успешно», фоновая
  * сверка): строка платежа блокируется, второй вызов видит уже оплаченный счёт и ничего не делает.
  */
@@ -26,6 +30,9 @@ final class PaymentReconciler
 {
     /** Через сколько минут после конца жизни счёта «ждёт оплаты» превращается в «истёк». */
     private const EXPIRY_GRACE_MINUTES = 10;
+
+    /** Как часто фоновая сверка заново спрашивает банк по одному закрытому без оплаты счёту. */
+    private const RECHECK_PAUSE_MINUTES = 30;
 
     public function __construct(
         private readonly Gateway $gateway,
@@ -36,7 +43,7 @@ final class PaymentReconciler
     /** Спрашивает банк и применяет ответ. Сбой связи оставляет счёт как есть: его перепроверит фоновая сверка. */
     public function check(Payment $payment): Payment
     {
-        if ($payment->isFinal()) {
+        if ($payment->isPaid()) {
             return $payment;
         }
 
@@ -60,15 +67,29 @@ final class PaymentReconciler
             /** @var Payment $locked */
             $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
 
-            if ($locked->isFinal()) {
+            if ($locked->isPaid()) {
                 return $locked;
             }
+
+            $wasClosed = $locked->isClosedUnpaid();
 
             $locked->checked_at = now();
             $payload = $locked->payload ?? [];
             $payload['bank_state'] = $state->raw !== [] ? $state->raw : ['found' => $state->found, 'message' => $state->message];
             unset($payload['last_error']);
             $locked->payload = $payload;
+
+            // Платёж уже отдан на решение администратора (деньги могли вернуть): сам он больше не включается и не
+            // закрывается, запоминаем только свежий ответ банка.
+            if (isset($payload['hold'])) {
+                if ($state->found) {
+                    $locked->bank_state = $state->state;
+                }
+
+                $locked->save();
+
+                return $locked;
+            }
 
             if (! $state->found) {
                 $this->expireIfStale($locked);
@@ -93,6 +114,27 @@ final class PaymentReconciler
                     return $locked;
                 }
 
+                $hold = $this->holdReason($locked);
+
+                if ($hold !== null) {
+                    $payload['hold'] = $payload['anomaly'] = $hold;
+                    $locked->payload = $payload;
+                    $locked->status = Payment::STATUS_VERIFYING;
+                    $locked->rrn = $state->rrn ?? $locked->rrn;
+                    $locked->last_digits = $state->lastDigits ?? $locked->last_digits;
+                    $locked->save();
+                    Log::critical('Web-платёж: деньги приняты, но тариф без администратора не включается', ['invoice' => $locked->invoice_id, 'reason' => $hold]);
+
+                    return $locked;
+                }
+
+                if ($wasClosed) {
+                    Log::warning('Web-платёж: банк подтвердил оплату по уже закрытому счёту, тариф включается', ['invoice' => $locked->invoice_id, 'was' => $locked->status]);
+                }
+
+                unset($payload['anomaly']);
+                $locked->payload = $payload;
+
                 $locked->fill([
                     'status' => Payment::STATUS_PAID,
                     'paid_at' => now(),
@@ -105,7 +147,14 @@ final class PaymentReconciler
                 return $locked;
             }
 
-            if ($state->isDead()) {
+            if ($state->isDead() && $locked->bankReportedPaid()) {
+                // Банк сам присылал «оплачено», а теперь отвечает «отменён / ошибка / просрочен»: деньги могли списаться.
+                // Молча не закрываем, разбирается человек.
+                $payload['anomaly'] = "банк присылал оповещение «оплачено», а на запрос состояния отвечает {$state->state}";
+                $locked->payload = $payload;
+                $locked->status = Payment::STATUS_VERIFYING;
+                Log::critical('Web-платёж: банк сообщал об оплате, а теперь не подтверждает', ['invoice' => $locked->invoice_id, 'state' => $state->state]);
+            } elseif ($state->isDead()) {
                 $locked->status = match ($state->state) {
                     BankState::CANCELLED => Payment::STATUS_CANCELLED,
                     BankState::EXPIRED => Payment::STATUS_EXPIRED,
@@ -129,15 +178,25 @@ final class PaymentReconciler
     }
 
     /**
-     * Фоновая сверка: спрашивает банк по всем неоплаченным счетам, которые уже могли быть оплачены.
+     * Фоновая сверка: спрашивает банк по открытым счетам, которые уже могли быть оплачены, и ещё несколько дней
+     * перепроверяет закрытые без оплаты (не чаще раза в полчаса каждый). Сначала те, кого дольше не проверяли.
      *
      * @return int сколько счетов проверено
      */
     public function reconcileOpen(int $limit = 100): int
     {
         $payments = Payment::query()
-            ->open()
             ->where('created_at', '<=', now()->subMinutes(2))
+            ->where(fn ($query) => $query
+                ->whereIn('status', [Payment::STATUS_PENDING, Payment::STATUS_VERIFYING])
+                ->orWhere(fn ($closed) => $closed
+                    ->whereIn('status', Payment::CLOSED_UNPAID_STATUSES)
+                    ->where('created_at', '>=', now()->subDays(Payment::recheckDays()))
+                    ->where(fn ($due) => $due
+                        ->whereNull('checked_at')
+                        ->orWhere('checked_at', '<=', now()->subMinutes(self::RECHECK_PAUSE_MINUTES)))))
+            ->orderByRaw('checked_at is not null')
+            ->orderBy('checked_at')
             ->orderBy('id')
             ->limit($limit)
             ->get();
@@ -153,8 +212,45 @@ final class PaymentReconciler
         return $payments->count();
     }
 
-    /** Включает тариф; возвращает подписку или null, если участницы уже нет (профиль удалён после оплаты). */
-    private function activate(Payment $payment): ?Subscription
+    /**
+     * Почему оплаченный счёт нельзя включить без администратора; null, если можно. Это случаи, когда с момента
+     * создания счёта обстоятельства изменились, и автоматическая выдача дала бы лишнее или пропала бы впустую.
+     */
+    private function holdReason(Payment $payment): ?string
+    {
+        if ($payment->is_test && ! config('webpayment.is_test')) {
+            return 'это тестовый счёт, а приём платежей уже боевой: денег по нему не списывалось';
+        }
+
+        $user = $payment->botUser;
+
+        if ($user === null) {
+            return null;
+        }
+
+        if ($user->isRejected()) {
+            return 'участница заблокирована: верните деньги или разблокируйте её и подтвердите оплату';
+        }
+
+        if ($user->currentPlan()->rank() > $payment->planEnum()->rank()) {
+            return "у участницы уже действует пакет выше ({$user->currentPlan()->shortTitle()}), чем в этом счёте";
+        }
+
+        // Скидка при переходе: остаток, зачтённый в цену, должен быть ещё не использован.
+        $credited = (array) ($payment->payload['upgrade']['subscriptions'] ?? []);
+
+        if ($credited !== [] && $user->subscriptions()->whereIn('id', $credited)->where('ends_at', '>', now())->count() < count($credited)) {
+            return 'счёт выставлен со скидкой, но зачтённый остаток прежнего пакета уже использован или закрыт';
+        }
+
+        return null;
+    }
+
+    /**
+     * Включает тариф по оплаченному счёту и закрывает зачтённые периоды: и при подтверждении банком, и при ручном
+     * подтверждении администратором. Возвращает подписку или null, если участницы уже нет (профиль удалён).
+     */
+    public function activate(Payment $payment, ?string $note = null): ?Subscription
     {
         $user = $payment->botUser;
 
@@ -170,7 +266,7 @@ final class PaymentReconciler
             $payment->months,
             Subscription::SOURCE_PAYMENT,
             $payment,
-            'Оплата '.$payment->invoice_id,
+            $note ?? 'Оплата '.$payment->invoice_id,
         );
 
         // Переход на тариф выше со скидкой за остаток: засчитанные периоды ниже стоящего тарифа закрываются
@@ -207,7 +303,9 @@ final class PaymentReconciler
 
     private function expireIfStale(Payment $payment): void
     {
-        if ($payment->isOpen() && $payment->expires_at->copy()->addMinutes(self::EXPIRY_GRACE_MINUTES)->isPast()) {
+        // По таймеру закрывается только счёт, по которому банк ничего не сообщал. «Проверяется» означает, что банк
+        // присылал «оплачено»: такой счёт сам не истекает.
+        if ($payment->status === Payment::STATUS_PENDING && $payment->expires_at->copy()->addMinutes(self::EXPIRY_GRACE_MINUTES)->isPast()) {
             $payment->status = Payment::STATUS_EXPIRED;
         }
     }
@@ -215,9 +313,13 @@ final class PaymentReconciler
     /** @param array<string, mixed> $extra */
     private function remember(Payment $payment, array $extra): void
     {
-        $payment->forceFill([
-            'checked_at' => now(),
-            'payload' => array_merge($payment->payload ?? [], $extra),
-        ])->save();
+        DB::transaction(function () use ($payment, $extra): void {
+            $locked = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+
+            $locked->forceFill([
+                'checked_at' => now(),
+                'payload' => array_merge($locked->payload ?? [], $extra),
+            ])->save();
+        });
     }
 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Models;
 
 use App\Enums\Plan;
+use App\Services\Payments\WebPayment\BankState;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -29,8 +30,11 @@ class Payment extends Model
 
     public const STATUS_EXPIRED = 'expired';
 
-    /** Статусы, после которых счёт больше не меняется. */
-    public const FINAL_STATUSES = [self::STATUS_PAID, self::STATUS_FAILED, self::STATUS_CANCELLED, self::STATUS_EXPIRED];
+    /**
+     * Счёт закрыт без оплаты. Это не навсегда: если банк позже подтвердит оплату, счёт станет оплаченным
+     * (PaymentReconciler). Окончателен только STATUS_PAID.
+     */
+    public const CLOSED_UNPAID_STATUSES = [self::STATUS_FAILED, self::STATUS_CANCELLED, self::STATUS_EXPIRED];
 
     protected $fillable = [
         'bot_user_id',
@@ -79,9 +83,28 @@ class Payment extends Model
         return Plan::fromStored($this->plan);
     }
 
-    public function isFinal(): bool
+    public function isClosedUnpaid(): bool
     {
-        return in_array($this->status, self::FINAL_STATUSES, true);
+        return in_array($this->status, self::CLOSED_UNPAID_STATUSES, true);
+    }
+
+    /** Банк присылал на ResultURL «оплачено» (подпись проверена). */
+    public function bankReportedPaid(): bool
+    {
+        return ($this->payload['result']['status'] ?? null) !== null
+            && strtolower((string) $this->payload['result']['status']) === 'paid';
+    }
+
+    /** Банк на запрос состояния ответил «отменён», «ошибка» или «просрочен». */
+    public function bankConfirmedUnpaid(): bool
+    {
+        return in_array($this->bank_state, [BankState::CANCELLED, BankState::ERROR, BankState::EXPIRED], true);
+    }
+
+    /** Сколько дней после создания закрытый без оплаты счёт ещё перепроверяется в банке. */
+    public static function recheckDays(): int
+    {
+        return max(1, (int) config('webpayment.recheck_days', 3));
     }
 
     public function isPaid(): bool
@@ -99,9 +122,10 @@ class Payment extends Model
      * Почему счёт нельзя удалить; null, если можно.
      *
      * Счёт — запись о деньгах, поэтому стирать можно только то, за что деньги не принимались: тестовый счёт
-     * (банк при IsTest ничего не списывает) и боевой, по которому банк уже подтвердил, что оплаты нет
-     * (не оплачен, отменён, истёк). Оплаченный, проверяемый и ещё живой боевой счёт остаются: по ним могли
-     * принять деньги, а банк пришлёт оповещение об оплате на номер, которого у нас уже не будет.
+     * (банк при IsTest ничего не списывает) и боевой, закрытый без оплаты, если банк сам подтвердил, что её нет,
+     * или срок перепроверки уже прошёл. Оплаченный, проверяемый и ещё живой боевой счёт остаются: по ним могли
+     * принять деньги, а банк пришлёт оповещение об оплате на номер, которого у нас уже не будет. Счёт, по которому
+     * банк хоть раз сообщал об оплате, не удаляется.
      */
     public function deleteBlockedReason(): ?string
     {
@@ -110,11 +134,29 @@ class Payment extends Model
         }
 
         return match ($this->status) {
-            self::STATUS_FAILED, self::STATUS_CANCELLED, self::STATUS_EXPIRED => null,
+            self::STATUS_FAILED, self::STATUS_CANCELLED, self::STATUS_EXPIRED => $this->closedDeleteBlockedReason(),
             self::STATUS_PAID => __('Оплаченный счёт удалить нельзя: это запись о принятых деньгах, по ней выдан тариф. Ошибочно выданный тариф снимают в карточке подписки, а деньги возвращают в кабинете банка.'),
             self::STATUS_VERIFYING => __('Счёт проверяется: банк мог принять деньги. Сначала нажмите «Проверить в банке» или подтвердите оплату вручную.'),
             default => __('Боевой счёт ещё может быть оплачен. Нажмите «Проверить в банке»: когда банк подтвердит, что оплаты нет (счёт станет «Истёк», «Отменён» или «Не оплачен»), его можно будет удалить.'),
         };
+    }
+
+    private function closedDeleteBlockedReason(): ?string
+    {
+        if ($this->bankReportedPaid()) {
+            return __('Банк сообщал об оплате по этому счёту, поэтому удалить его нельзя. Проверьте платёж в кабинете банка.');
+        }
+
+        if ($this->bankConfirmedUnpaid()) {
+            return null;
+        }
+
+        // Банк так и не сказал ни «оплачен», ни «просрочен»: даём время на перепроверку.
+        if ($this->checked_at !== null && $this->created_at->lt(now()->subDays(self::recheckDays()))) {
+            return null;
+        }
+
+        return __('Банк ещё не подтвердил, что оплаты нет. Нажмите «Проверить в банке». Если банк не подтвердит, счёт можно будет удалить через :days дн. после создания.', ['days' => self::recheckDays()]);
     }
 
     public function isDeletable(): bool
@@ -125,9 +167,11 @@ class Payment extends Model
     /** Что сказать администратору перед удалением (окно подтверждения). */
     public function deleteWarning(): string
     {
-        $text = $this->is_test
-            ? __('Это тестовый счёт: деньги по нему не списывались. Он исчезнет из списка без возможности восстановления.')
-            : __('Банк подтвердил, что оплаты по этому счёту нет. Он исчезнет из списка без возможности восстановления.');
+        $text = match (true) {
+            $this->is_test => __('Это тестовый счёт: деньги по нему не списывались. Он исчезнет из списка без возможности восстановления.'),
+            $this->bankConfirmedUnpaid() => __('Банк подтвердил, что оплаты по этому счёту нет. Он исчезнет из списка без возможности восстановления.'),
+            default => __('Банк не сообщал об оплате, срок перепроверки прошёл. Перед удалением убедитесь в кабинете банка, что денег по счёту нет. Счёт исчезнет без возможности восстановления.'),
+        };
 
         if ($this->subscription !== null) {
             $text .= ' '.__('Тариф участницы останется: снять его можно в карточке подписки.');
