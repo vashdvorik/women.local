@@ -9,6 +9,7 @@ use App\Models\Subscription;
 use App\Services\Subscriptions\SubscriptionNotifier;
 use App\Services\Subscriptions\SubscriptionService;
 use Illuminate\Support\Facades\DB;
+use App\Support\PaymentLog;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -40,8 +41,12 @@ final class PaymentReconciler
         private readonly SubscriptionNotifier $notifier,
     ) {}
 
-    /** Спрашивает банк и применяет ответ. Сбой связи оставляет счёт как есть: его перепроверит фоновая сверка. */
-    public function check(Payment $payment): Payment
+    /**
+     * Спрашивает банк и применяет ответ. Сбой связи оставляет счёт как есть: его перепроверит фоновая сверка.
+     *
+     * @param  string  $source  кто спросил (для журнала платежей): callback, return, cron, admin:N, system
+     */
+    public function check(Payment $payment, string $source = 'system'): Payment
     {
         if ($payment->isPaid()) {
             return $payment;
@@ -51,17 +56,19 @@ final class PaymentReconciler
             $state = $this->gateway->getState($payment);
         } catch (GatewayException $e) {
             $this->remember($payment, ['last_error' => $e->getMessage()]);
+            PaymentLog::event('bank.check.failed', ['invoice' => $payment->invoice_id, 'source' => $source, 'status' => $payment->status, 'error' => mb_substr($e->getMessage(), 0, 300)]);
             Log::warning('Web-платёж: не удалось проверить счёт в банке', ['invoice' => $payment->invoice_id, 'error' => $e->getMessage()]);
 
             return $payment->refresh();
         }
 
-        return $this->apply($payment, $state);
+        return $this->apply($payment, $state, $source);
     }
 
-    public function apply(Payment $payment, BankState $state): Payment
+    public function apply(Payment $payment, BankState $state, string $source = 'system'): Payment
     {
         $activated = null;
+        $before = $payment->status;
 
         $payment = DB::transaction(function () use ($payment, $state, &$activated): Payment {
             /** @var Payment $locked */
@@ -169,6 +176,20 @@ final class PaymentReconciler
             return $locked;
         });
 
+        PaymentLog::event('bank.check', [
+            'invoice' => $payment->invoice_id,
+            'source' => $source,
+            'found' => $state->found,
+            'bank_state' => $state->state,
+            'bank_sum' => $state->sumKopecks,
+            'bank_message' => $state->message,
+            'status_before' => $before,
+            'status_after' => $payment->status,
+            'plan_granted' => $activated !== null,
+            'hold' => $payment->payload['hold'] ?? null,
+            'anomaly' => $payment->payload['anomaly'] ?? null,
+        ]);
+
         // Сообщение в Telegram — уже после фиксации в базе: сбой бота не должен откатывать оплату.
         if ($activated !== null) {
             $this->notifier->activated($activated);
@@ -203,7 +224,7 @@ final class PaymentReconciler
 
         foreach ($payments as $payment) {
             try {
-                $this->check($payment);
+                $this->check($payment, 'cron');
             } catch (Throwable $e) {
                 report($e);
             }

@@ -73,6 +73,18 @@ return [
             'replace_placeholders' => true,
         ],
 
+        // Журнал платежей (App\Support\PaymentLog): свой файл на 90 дней, пишется всегда, не зависит от LOG_LEVEL.
+        // В тестах никуда не пишется.
+        'payments' => env('APP_ENV') === 'testing'
+            ? ['driver' => 'monolog', 'handler' => NullHandler::class]
+            : [
+                'driver' => 'daily',
+                'path' => storage_path('logs/payments.log'),
+                'level' => 'info',
+                'days' => (int) env('LOG_PAYMENTS_DAYS', 90),
+                'replace_placeholders' => true,
+            ],
+
         'slack' => [
             'driver' => 'slack',
             'url' => env('LOG_SLACK_WEBHOOK_URL'),

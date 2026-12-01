@@ -8,6 +8,7 @@ use App\Enums\Plan;
 use App\Models\BotUser;
 use App\Models\Payment;
 use App\Services\Subscriptions\UpgradePricing;
+use App\Support\PaymentLog;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -62,6 +63,8 @@ final class Checkout
             ->first();
 
         if ($existing !== null) {
+            PaymentLog::event('checkout.reused', ['invoice' => $existing->invoice_id, 'user' => $user->id]);
+
             return $existing;
         }
 
@@ -71,7 +74,7 @@ final class Checkout
         // базы его не пропустит, и мы просто берём другой.
         for ($attempt = 1; ; $attempt++) {
             try {
-                return Payment::create([
+                $payment = Payment::create([
                     'bot_user_id' => $user->id,
                     'telegram_id' => $user->telegram_id,
                     'plan' => $plan->value,
@@ -88,6 +91,13 @@ final class Checkout
                         ? ['upgrade' => ['from' => $quote['from']->value, 'full' => $quote['full'], 'credit' => $quote['credit'], 'subscriptions' => $quote['subscriptions']]]
                         : null,
                 ]);
+
+                PaymentLog::event('checkout.created', [
+                    'invoice' => $payment->invoice_id, 'user' => $user->id, 'plan' => $plan->value, 'amount' => $amount,
+                    'test' => $isTest, 'driver' => $payment->driver, 'upgrade_credit' => $quote['credit'],
+                ]);
+
+                return $payment;
             } catch (UniqueConstraintViolationException $e) {
                 if ($attempt >= self::INVOICE_ATTEMPTS) {
                     throw $e;

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Payment;
 use App\Models\Subscription;
 use App\Services\Payments\WebPayment\PaymentReconciler;
+use App\Support\PaymentLog;
 use App\Services\Subscriptions\SubscriptionNotifier;
 use Illuminate\Contracts\View\View;
 use Illuminate\Http\RedirectResponse;
@@ -61,7 +62,7 @@ class PaymentController extends Controller
     /** Спросить банк о состоянии счёта прямо сейчас (GetState) и применить ответ. */
     public function recheck(Payment $payment, PaymentReconciler $reconciler): RedirectResponse
     {
-        $payment = $reconciler->check($payment);
+        $payment = $reconciler->check($payment, 'admin:'.auth()->id());
 
         $message = $payment->isPaid()
             ? __('Банк подтвердил оплату, тариф включён.')
@@ -116,6 +117,8 @@ class PaymentController extends Controller
 
             $payment->forceFill(['status' => Payment::STATUS_PAID, 'paid_at' => now(), 'payload' => $payload])->save();
 
+            PaymentLog::event('admin.confirm', ['invoice' => $payment->invoice_id, 'admin' => auth()->id(), 'user' => $payment->bot_user_id, 'plan' => $payment->plan]);
+
             return $reconciler->activate($payment, __('Подтверждено вручную: :invoice', ['invoice' => $payment->invoice_id]));
         });
 
@@ -140,6 +143,7 @@ class PaymentController extends Controller
 
             if ($reason === null) {
                 $locked->delete();
+                PaymentLog::event('admin.delete', ['invoice' => $locked->invoice_id, 'status' => $locked->status, 'admin' => auth()->id()]);
                 Log::notice('Payment deleted by admin', [
                     'invoice' => $locked->invoice_id,
                     'status' => $locked->status,

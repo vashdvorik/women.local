@@ -134,7 +134,7 @@ final class ResultHandler
         }
 
         // Решающий шаг: тариф включится, только если банк сам подтвердит оплату через GetState.
-        $this->reconciler->check($payment);
+        $this->reconciler->check($payment, 'callback');
 
         return self::OK;
     }

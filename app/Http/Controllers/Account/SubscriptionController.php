@@ -11,6 +11,7 @@ use App\Services\Payments\WebPayment\Checkout;
 use App\Services\Payments\WebPayment\PaymentReconciler;
 use App\Services\Payments\WebPayment\PaymentsUnavailable;
 use App\Services\Subscriptions\PlanPurchase;
+use App\Support\PaymentLog;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -95,8 +96,10 @@ class SubscriptionController extends Controller
         // Спрашиваем банк и по закрытому без оплаты счёту: участница могла заплатить уже после того, как он закрылся.
         // Не чаще раза в 20 секунд на счёт: страницу можно обновлять сколько угодно.
         if ($payment !== null && ! $payment->isPaid() && Cache::add('payment-result-check:'.$payment->id, true, now()->addSeconds(20))) {
-            $payment = $this->reconciler->check($payment);
+            $payment = $this->reconciler->check($payment, 'return');
         }
+
+        PaymentLog::event('return', ['invoice' => $invoice !== '' ? mb_substr($invoice, 0, 32) : null, 'user' => $user->id, 'status' => $payment?->status, 'page' => $request->routeIs('account.subscription.fail') ? 'fail' : 'success']);
 
         $state = match (true) {
             $payment === null => 'unknown',
